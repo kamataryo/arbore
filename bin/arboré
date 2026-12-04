@@ -150,13 +150,23 @@ down_dir() {
       continue
     fi
     # ボリュームには working_dir ラベルが無く、本体のコンテナが消えていると上の確認では守れない
-    volumes=--volumes
-    own_project "$p" "$1" || {
+    volumes=--volumes mine=
+    if ! own_project "$p" "$1"; then
       volumes=
       echo "arboré: プロジェクト名 $p は本体と共通かもしれないので、ボリュームは残します" >&2
-    }
+    else
+      # name を固定したボリュームは、先に作ったのが worktree だと worktree のラベルが付く。本体も使うものなので残す。
+      # --volumes では選べないので、そのときだけ <プロジェクト名>_ で始まるものを名前で消す（匿名ボリュームは残る）
+      labeled="$(docker volume ls -q --filter "label=com.docker.compose.project=$p")"
+      fixed="$(printf '%s\n' "$labeled" | grep -v "^${p}_" || true)"
+      if [ -n "$fixed" ]; then
+        volumes= mine="$(printf '%s\n' "$labeled" | grep "^${p}_" || true)"
+        echo "arboré: name が固定されたボリュームは残します: $(echo $fixed)" >&2
+      fi
+    fi
     # compose ファイルを読ませず、ラベルだけで対象を選ばせる（-p でもカレントの compose は読まれる）
     (cd / && docker compose -p "$p" down --remove-orphans $volumes)
+    [ -z "$mine" ] || printf '%s\n' "$mine" | while IFS= read -r v; do docker volume rm "$v" >/dev/null; done
   done
 }
 

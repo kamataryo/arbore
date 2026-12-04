@@ -14,6 +14,7 @@ check() { if eval "$2"; then echo "  ok: $1"; else echo "  NG: $1"; fail=1; fi; 
 # コンテナは "プロジェクト<TAB>working_dir" の行で表し、ps はラベルの filter に応じて引く
 mkdir -p "$tmp/bin"
 : > "$tmp/containers"
+: > "$tmp/volumes"
 cat > "$tmp/bin/docker" <<EOF
 #!/bin/sh
 st="$tmp/containers"
@@ -23,6 +24,13 @@ if [ "\$1" = ps ]; then
     com.docker.compose.project.working_dir=*) awk -F'\t' -v v="\${f#*=}" '\$2 == v { print \$1 }' "\$st" ;;
     com.docker.compose.project=*) awk -F'\t' -v v="\${f#*=}" '\$1 == v { print \$2 }' "\$st" ;;
     *) cut -f2 "\$st" ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = volume ]; then
+  case "\$2" in
+    ls) for a; do case "\$a" in label=*) awk -F'\t' -v v="\${a##*=}" '\$1 == v { print \$2 }' "$tmp/volumes" ;; esac; done ;;
+    rm) echo "\$3" >> "$tmp/volrm.log" ;;
   esac
   exit 0
 fi
@@ -135,7 +143,8 @@ git merge -q --squash p-squash >/dev/null && git commit -qm squash
 echo f > f && git add f && git commit -qm f && git cherry-pick ..p-rebase >/dev/null
 "$arbore" create p-open >/dev/null 2>&1 && ci p-open g
 "$arbore" create p-fresh >/dev/null 2>&1
-up gone "$tmp/proj.gone" && up web "$tmp/proj.gone/apps/web" && up proj-gone-apps-api "$tmp/proj.gone/apps/api" && up outside "$tmp/elsewhere" && up live "$tmp/proj.p-open"
+up gone "$tmp/proj.gone" && up web "$tmp/proj.gone/apps/web" && up proj-gone-apps-api "$tmp/proj.gone/apps/api" && up proj-gone-apps-fix "$tmp/proj.gone/apps/fix" && up outside "$tmp/elsewhere" && up live "$tmp/proj.p-open"
+printf 'proj-gone-apps-fix\t%s\n' proj-gone-apps-fix_data fixedvol >> "$tmp/volumes"
 out="$("$arbore" prune </dev/null 2>/dev/null)"
 check "消えた worktree のコンテナを拾う" 'echo "$out" | grep -qx "  $tmp/proj.gone"'
 check "ほかの場所・現存する worktree のコンテナは拾わない" '! echo "$out" | grep -qE "elsewhere|proj.p-open$"'
@@ -147,6 +156,7 @@ check "y で消える" '[ ! -e "$tmp/proj.p-merged" ] && [ ! -e "$tmp/proj.p-squ
 check "y で残ったコンテナも片付ける" 'grep -qx gone "$tmp/down.log" && ! grep -qxE "outside|live" "$tmp/down.log"'
 check "本体と同じになりうるプロジェクト名ならボリュームは残す" 'grep -qx web "$tmp/down.log" && ! grep -qx web "$tmp/volumes.log"'
 check "下のディレクトリでも固有の名前ならボリュームも消す" 'grep -qx proj-gone-apps-api "$tmp/volumes.log"'
+check "name を固定したボリュームがあれば、それを残して固有のものだけ消す" 'grep -qx proj-gone-apps-fix "$tmp/down.log" && ! grep -qx proj-gone-apps-fix "$tmp/volumes.log" && grep -qx proj-gone-apps-fix_data "$tmp/volrm.log" && ! grep -qx fixedvol "$tmp/volrm.log"'
 check "--branch でブランチも消える" '! git rev-parse -q --verify refs/heads/p-squash >/dev/null && git rev-parse -q --verify refs/heads/p-open >/dev/null'
 
 echo "補完スクリプトが両シェルで読める"
