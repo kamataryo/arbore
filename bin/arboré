@@ -62,7 +62,16 @@ copy_includes() {
   rm -f "$list" "$list.ignored"
 }
 
+# worktree $1 の中で compose ファイルがありうるディレクトリ。ルートは常に含める。
+# その下は Git 管理下のものだけを見る（node_modules などを拾わない）
+compose_dirs() {
+  printf '%s\n' "$1"
+  git -C "$1" -c core.quotePath=false ls-files -- '*compose.yaml' '*compose.yml' \
+    | sed -nE 's#/(docker-)?compose\.ya?ml$##p' | sort -u | while IFS= read -r d; do printf '%s\n' "$1/$d"; done
+}
+
 # 元の compose を正規化して読み、ぶつかるものだけを書き換えた override を置く。
+# 必須の環境変数が無いなどで読めないものは、知らせて飛ばす（ほかの override と worktree は使えるように）
 # - name: 元の compose が name を固定していると、本体と同じプロジェクトとして扱われてしまう
 # - container_name: 固定値なので先頭にプロジェクト名を付ける
 # - ports: リストは既定だと追記マージで元のポートが残るので、!override で丸ごと置き換える
@@ -74,29 +83,33 @@ gen_override() {
   done
   [ -n "$found" ] || return 0
   for f in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
-    [ -e "$dir/$f" ] && { echo "arboré: $f があるので override の生成をスキップしました" >&2; return 0; }
+    [ -e "$dir/$f" ] && { echo "arboré: $dir/$f があるので override の生成をスキップしました" >&2; return 0; }
   done
-  command -v docker >/dev/null || { echo "arboré: docker が無いので override の生成をスキップしました" >&2; return 0; }
+  command -v docker >/dev/null || { echo "arboré: docker が無いので override の生成をスキップしました: $dir" >&2; return 0; }
   command -v jq >/dev/null || die "jq が必要です"
 
   project="$(project_name "$dir")"
-  config="$(cd "$dir" && docker compose config --format json)"
-  # name を明示した network / volume はプロジェクト名が付かず、本体と共有されてしまう
-  echo "$config" | jq -r --arg p "$(echo "$config" | jq -r .name)" '
-    [(.networks, .volumes) | objects | to_entries[]
-      | select(.value.external != true and (.value.name // "" | startswith($p + "_") | not)) | .value.name]
-    | .[] | "arboré: \(.) は name が固定されているので本体と共有されます"' >&2
-  {
-    echo "$MARK (index: $index)"
-    echo "$config" | jq --arg p "$project" --argjson off "$((index * 1000))" '
+  config="$(cd "$dir" && docker compose config --format json)" \
+    || { echo "arboré: compose を読めないので override の生成をスキップしました: $dir" >&2; return 0; }
+  # external や name を明示した network / volume はプロジェクト名が付かず、本体と共有されてしまう。
+  # JSON の \n を改行に変えてしまう echo があるので printf で渡す
+  printf '%s\n' "$config" | jq -r '
+    .name as $p | (.networks, .volumes) | objects | .[]
+      | select(.external or (.name // "" | startswith($p + "_") | not))
+      | "arboré: \(.name) は\(if .external then " external な" else " name が固定されている" end)ので本体と共有されます"' >&2
+  override="$(printf '%s\n' "$config" | jq --arg p "$project" --argjson off "$((index * 1000))" '
       def shift: tostring | split("-") | map(tonumber + $off
         | if . > 65535 then error("ポートが 65535 を超えます: \(.)") else tostring end) | join("-");
       { name: $p,
         services: (.services | map_values(
           (if .container_name then {container_name: "\($p)-\(.container_name)"} else {} end)
           + (if any(.ports[]?; .published) then {ports: [.ports[] | if .published then .published |= shift else . end]} else {} end)
-        ) | with_entries(select(.value != {}))) }'
-  } | sed 's/^\( *"ports": \)\[/\1!override [/' > "$dir/$OVERRIDE"
+        ) | with_entries(select(.value != {}))) }')" \
+    || { echo "arboré: override の生成をスキップしました: $dir" >&2; return 0; }
+  {
+    echo "$MARK (index: $index)"
+    printf '%s\n' "$override" | sed 's/^\( *"ports": \)\[/\1!override [/'
+  } > "$dir/$OVERRIDE"
   echo "override : $dir/${OVERRIDE}（プロジェクト名 ${project}、ポート +$((index * 1000))）"
 }
 
@@ -114,7 +127,7 @@ cmd_create() {
   fi
   echo "$index" > "$(git -C "$dir" rev-parse --absolute-git-dir)/arbore-index"
   copy_includes "$main" "$dir"
-  gen_override "$dir" "$index"
+  compose_dirs "$dir" | while IFS= read -r d; do gen_override "$d" "$index"; done
   echo "worktree : $dir"
   echo "branch   : $name"
 }
@@ -123,13 +136,17 @@ cmd_create() {
 # プロジェクト名ではなく Compose が付ける working_dir ラベルで選ぶので、override の有無や名前の衝突に左右されない
 down_dir() {
   command -v docker >/dev/null || return 0
+  wt="${1#"$main".}"
+  wt="$main.${wt%%/*}"
   docker ps -a --filter "label=com.docker.compose.project.working_dir=$1" \
     --format '{{.Label "com.docker.compose.project"}}' | sort -u | while IFS= read -r p; do
-    # 本体など別のディレクトリと同じプロジェクト名なら、down すると巻き添えになるので触らない
+    # 本体など worktree の外と同じプロジェクト名なら、down すると巻き添えになるので触らない。
+    # macOS の sh（bash 3.2）は $( ) の中の case を、パターンの ( が無いと読み違える
     other="$(docker ps -a --filter "label=com.docker.compose.project=$p" \
-      --format '{{.Label "com.docker.compose.project.working_dir"}}' | grep -vxF "$1" || true)"
+      --format '{{.Label "com.docker.compose.project.working_dir"}}' \
+      | while IFS= read -r d; do case "$d/" in ("$wt"/*) ;; (*) echo "$d" ;; esac; done)"
     if [ -n "$other" ]; then
-      echo "arboré: プロジェクト $p は $1 以外でも使われているので、コンテナを残しました" >&2
+      echo "arboré: プロジェクト $p は $wt の外でも使われているので、コンテナを残しました" >&2
       continue
     fi
     # ボリュームには working_dir ラベルが無く、本体のコンテナが消えていると上の確認では守れない
@@ -143,14 +160,16 @@ down_dir() {
   done
 }
 
-# arboré の worktree の位置（<repo>.*）で起動され、そのディレクトリがもう無いもの
-orphan_dirs() {
+# compose プロジェクトが起動されたディレクトリのうち、文字列 $1 で始まるもの（末尾に / を付けて比べる）
+started_dirs() {
   command -v docker >/dev/null || return 0
-  prefix="$(main_root)."
   docker ps -a --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u | while IFS= read -r d; do
-    case "$d" in "$prefix"*) [ -d "$d" ] || echo "$d" ;; esac
+    case "$d/" in "$1"*) echo "$d" ;; esac
   done
 }
+
+# arboré の worktree の位置（<repo>.*）で起動され、そのディレクトリがもう無いもの
+orphan_dirs() { started_dirs "$(main_root)." | while IFS= read -r d; do [ -d "$d" ] || echo "$d"; done; }
 
 cmd_remove() {
   name="${1:?usage: arboré remove <name>}"
@@ -161,11 +180,14 @@ cmd_remove() {
   branch="$(git -C "$dir" branch --show-current)"
   # コンテナを消してから git に断られると中途半端に残るので、未コミットの変更は先に見る
   # （安全弁。承知なら git worktree remove --force で直接消す）
-  dirty="$(git -C "$dir" status --porcelain | grep -vx "?? $OVERRIDE" || true)"
+  overrides="$(git -C "$dir" -c core.quotePath=false ls-files --others --exclude-standard -- "*$OVERRIDE" \
+    | while IFS= read -r f; do if head -n1 "$dir/$f" | grep -q "^$MARK"; then echo "$f"; fi; done)"
+  dirty="$(git -C "$dir" status --porcelain --untracked-files=no
+    git -C "$dir" -c core.quotePath=false ls-files --others --exclude-standard | grep -vxF "$overrides" | sed 's/^/?? /')"
   [ -z "$dirty" ] || die "未コミットの変更があります: $dir
 $dirty"
-  down_dir "$dir"
-  if head -n1 "$dir/$OVERRIDE" 2>/dev/null | grep -q "^$MARK"; then rm "$dir/$OVERRIDE"; fi
+  started_dirs "$dir/" | while IFS= read -r d; do down_dir "$d"; done
+  [ -z "$overrides" ] || printf '%s\n' "$overrides" | while IFS= read -r f; do rm "$dir/$f"; done
   git worktree remove "$dir"
   echo "削除しました: $dir"
   if [ -n "$branch" ] && [ -n "${drop_branch:-}" ]; then

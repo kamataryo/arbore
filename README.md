@@ -34,7 +34,7 @@ arboré remove feature/login   # 片付ける（ブランチは残る）
 | コマンド | 動作 |
 |---|---|
 | `arboré create <name>` | `../<repo>.<name>` に worktree を置きます。ブランチ `<name>` があればそれを使い、無ければ現在の HEAD から作ります。`/` はディレクトリ名では `-` になります |
-| `arboré remove <name>` | その worktree で起動したコンテナとボリュームを `docker compose down --volumes` で消してから、worktree を削除します。対象は Compose の `working_dir` ラベルで選ぶので、override が無くても片付きます。本体など別のディレクトリと同じプロジェクト名のものは残します。プロジェクト名が worktree に固有でなければ、本体のデータかもしれないのでボリュームは残します。ブランチは残します |
+| `arboré remove <name>` | その worktree（下のディレクトリも含む）で起動したコンテナとボリュームを `docker compose down --volumes` で消してから、worktree を削除します。対象は Compose の `working_dir` ラベルで選ぶので、override が無くても片付きます。本体など worktree の外と同じプロジェクト名のものは残します。プロジェクト名が worktree に固有でなければ、本体のデータかもしれないのでボリュームは残します。ブランチは残します |
 | `arboré prune [--branch]` | 取り込み先（`origin/HEAD`、無ければ本体のブランチ）に取り込まれた worktree を一覧し、確認のうえ `remove` します。merge / squash merge / rebase merge のどれでも検出しますが、作ってから一度もコミットしていないものは対象外です。`--branch` を付けるとブランチも消します。未コミットの変更がある worktree はスキップします。`git worktree remove` などで worktree だけ消えて残ったコンテナも一緒に一覧し、片付けます |
 | `arboré dir [name]` | worktree のパスを出力します。`cd "$(arboré dir <name>)"` で移動できます。`<name>` を省略すると本体のパスを出力します |
 | `arboré list` | arboré で作った worktree の名前を一覧します |
@@ -60,16 +60,19 @@ worktree の中から実行しても、本体のリポジトリを基準に動�
 
 compose ファイル（`compose.yaml` / `docker-compose.yaml` など）があると、`docker compose config` で正規化した構成から `docker-compose.override.yaml` を生成します。Compose が自動で読む名前なので、worktree の中では `docker compose up` するだけで効きます。
 
-- プロジェクト名を `<repo>-<name>` にします（元の compose が `name:` を固定していても本体と分かれます）
-- `container_name` の先頭に `<repo>-<name>-` を付けます
+ルートより下のディレクトリにある compose ファイルも、Git 管理下ならそれぞれの隣に生成します。`docker compose -f apps/web/compose.yaml up` のように `-f` で指定すると override は読まれないので、そのディレクトリに `cd` するか `--project-directory apps/web` を使ってください。
+
+- プロジェクト名を `<repo>-<name>` にします（元の compose が `name:` を固定していても本体と分かれます）。下のディレクトリでは `<repo>-<name>-apps-web` のようにパスを足します
+- `container_name` の先頭にプロジェクト名を付けます
 - 公開ポートを `+1000 × 番号` ずらします。番号は空いている一番小さいものを worktree ごとに割り当てます（1 つ目は +1000、2 つ目は +2000）
 
 次の場合は override を生成しません。
 
 - すでに override ファイルがある（Git 管理下、または `.worktreeinclude` でコピーされた）
 - docker コマンドが無い
+- `docker compose config` が失敗する（必須の環境変数が無いなど）
 
-`name:` を明示した network / volume は本体と共有されてしまうので、警告だけ出します。
+`external` や `name:` を明示した network / volume は本体と共有されてしまうので、警告だけ出します。
 
 ### 削除時の安全弁
 

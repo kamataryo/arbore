@@ -30,13 +30,15 @@ case "\$2" in
   -p) echo "\$3" >> "$tmp/down.log"
       case "\$*" in *--volumes*) echo "\$3" >> "$tmp/volumes.log" ;; esac
       awk -F'\t' -v v="\$3" '\$1 != v' "\$st" > "\$st.new" && mv "\$st.new" "\$st" ;;
-  config) cat <<'JSON'
+  config) [ ! -e broken ] || exit 1
+  cat <<'JSON'
 {"name":"fixed","services":{
   "web":{"container_name":"proxy","ports":[
     {"target":80,"published":"8080"},
     {"host_ip":"127.0.0.1","target":81,"published":"18080-18081"},
     {"target":9000}]},
-  "worker":{"image":"busybox"}}}
+  "worker":{"image":"busybox","command":["printf","a\\nb"]}},
+ "networks":{"default":{"name":"fixed_default"},"proxy":{"name":"traefik","external":true}}}
 JSON
   ;;
 esac
@@ -49,14 +51,16 @@ up() { printf '%s\t%s\n' "$1" "$2" >> "$tmp/containers"; }
 
 cd "$tmp" && mkdir proj && cd proj && git init -q
 printf 'services: {}\n' > docker-compose.yaml
-printf '.env\n' > .gitignore
-printf '.env\nREADME\n' > .worktreeinclude
+for d in 'apps/my web' apps/broken apps/own vendor/lib; do mkdir -p "$d" && printf 'services: {}\n' > "$d/compose.yml"; done
+touch apps/broken/broken apps/own/compose.override.yml apps/dev-compose.yaml
+printf '.env\nvendor\n' > .gitignore
+printf '.env\nREADME\nvendor\n' > .worktreeinclude
 git add . && git commit -qm init
 echo SECRET=1 > .env
 touch README
 
 echo "create"
-"$arbore" create feature/x >/dev/null 2>&1
+"$arbore" create feature/x >/dev/null 2>"$tmp/create.err"
 wt="$tmp/proj.feature-x"
 ov="$wt/docker-compose.override.yaml"
 check "worktree ができる" '[ -d "$wt" ]'
@@ -69,6 +73,12 @@ check "ports は !override" 'grep -q "\"ports\": !override \[" "$ov"'
 check "ポートは +1000" 'grep -q "\"9080\"" "$ov" && grep -q "\"19080-19081\"" "$ov"'
 check "元のポートは残らない" '! grep -q "\"8080\"" "$ov"'
 check "ports の無いサービスは書かない" '! grep -q worker "$ov"'
+nov="$wt/apps/my web/docker-compose.override.yaml"
+check "下のディレクトリの compose にも置く" 'grep -q "\"name\": \"proj-feature-x-apps-my-web\"" "$nov" && grep -q "\"9080\"" "$nov"'
+check "Git 管理外・自動で読まれない名前の compose には置かない" '[ -e "$wt/vendor/lib/compose.yml" ] && [ ! -e "$wt/vendor/lib/docker-compose.override.yaml" ] && [ ! -e "$wt/apps/docker-compose.override.yaml" ]'
+check "すでに override があるところには置かない" '[ ! -e "$wt/apps/own/docker-compose.override.yaml" ]'
+check "読めない compose は知らせて飛ばす" '[ ! -e "$wt/apps/broken/docker-compose.override.yaml" ] && grep -q "読めない.*apps/broken" "$tmp/create.err"'
+check "external は共有されると知らせる" 'grep -q "traefik は external" "$tmp/create.err" && ! grep -q fixed_default "$tmp/create.err"'
 check "list に出る" '[ "$("$arbore" list)" = feature-x ]'
 check "dir でパスを返す" '[ "$("$arbore" dir feature/x)" = "$wt" ]'
 check "dir は無ければ失敗" '! "$arbore" dir nothing >/dev/null 2>&1'
@@ -88,9 +98,17 @@ echo "remove"
 echo x >> "$wt/docker-compose.yaml"
 check "未コミットの変更があれば止まる" '! "$arbore" remove feature/x >/dev/null 2>&1 && [ -d "$wt" ] && [ ! -e "$tmp/down.log" ]'
 git -C "$wt" checkout -q docker-compose.yaml
-up proj-feature-x "$wt"
+echo mine > "$wt/apps/docker-compose.override.yaml"
+check "生成していない override があれば止まる" '! "$arbore" remove feature/x >/dev/null 2>&1 && [ -e "$nov" ] && [ ! -e "$tmp/down.log" ]'
+mv "$wt/apps/docker-compose.override.yaml" "$tmp/mine"
+up proj-feature-x "$wt" && up proj-feature-x-apps-my-web "$wt/apps/my web"
+up both "$wt/apps/own" && up both "$wt/apps/broken" && up neighbor "$tmp/proj.feature-x2"
 check "消える（slug 指定でも実際のブランチ名を案内する）" '"$arbore" remove feature-x | grep -q "ブランチ feature/x は" && [ ! -e "$wt" ]'
 check "worktree で起動したプロジェクトを down する" 'grep -qx proj-feature-x "$tmp/down.log"'
+check "下のディレクトリで起動したものもボリュームごと down する" 'grep -qx proj-feature-x-apps-my-web "$tmp/volumes.log"'
+check "同じ worktree の中で共有したプロジェクトも down する" 'grep -qx both "$tmp/down.log"'
+check "名前が前方一致する別の worktree のものは down しない" '! grep -qx neighbor "$tmp/down.log"'
+: > "$tmp/containers"
 up shared "$tmp/proj.y" && up shared "$tmp/proj"
 check "ブランチは残る" 'git rev-parse -q --verify refs/heads/feature/x >/dev/null'
 check "外から消すと案内は出ない" '! "$arbore" remove y 2>&1 >/dev/null | grep -q "cd "'
