@@ -18,8 +18,17 @@ main_root() {
 slug() { echo "$1" | tr / -; }
 wt_dir() { m="$(main_root)"; echo "$(dirname "$m")/$(basename "$m").$(slug "$1")"; }
 
-# Compose のプロジェクト名に使える形（小文字・英数字と _ -）にする
-project_name() { basename "$1" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9_-]/-/g'; }
+# worktree（かその下のディレクトリ）に割り当てるプロジェクト名。本体の隣からの相対パスを、
+# Compose のプロジェクト名に使える形（小文字・英数字と _ -）にする。$main は呼び出し元で決めておく
+project_name() { printf '%s\n' "${1#"$(dirname "$main")"/}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9_-]/-/g'; }
+
+# プロジェクト名 $1 がディレクトリ $2 に固有か。override の名前か、worktree 直下で Compose が既定で付ける名前。
+# 下のディレクトリの既定名（apps/web なら web）は本体と同じになるので含めない
+own_project() {
+  [ "$1" = "$(project_name "$2")" ] && return 0
+  case "${2#"$main".}" in */*) return 1 ;; esac
+  [ "$1" = "$(basename "$2" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9_-]//g; s/^[_-]*//')" ]
+}
 
 # 使われていない一番小さい番号。ポートのオフセット（× 1000）に使う。
 # 番号は各 worktree の gitdir に置くので、git worktree remove で一緒に消える
@@ -123,8 +132,14 @@ down_dir() {
       echo "arboré: プロジェクト $p は $1 以外でも使われているので、コンテナを残しました" >&2
       continue
     fi
+    # ボリュームには working_dir ラベルが無く、本体のコンテナが消えていると上の確認では守れない
+    volumes=--volumes
+    own_project "$p" "$1" || {
+      volumes=
+      echo "arboré: プロジェクト名 $p は本体と共通かもしれないので、ボリュームは残します" >&2
+    }
     # compose ファイルを読ませず、ラベルだけで対象を選ばせる（-p でもカレントの compose は読まれる）
-    (cd / && docker compose -p "$p" down --remove-orphans --volumes)
+    (cd / && docker compose -p "$p" down --remove-orphans $volumes)
   done
 }
 
@@ -186,6 +201,7 @@ merged() {
 
 cmd_prune() {
   case "${1:-}" in --branch) drop_branch=1 ;; '') drop_branch= ;; *) die "usage: arboré prune [--branch]" ;; esac
+  main="$(main_root)"
   base="$(base_ref)"
   targets="$(cmd_list | while IFS= read -r n; do
     b="$(git -C "$(wt_dir "$n")" branch --show-current)"
